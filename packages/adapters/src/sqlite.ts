@@ -67,6 +67,13 @@ export class SqlitePersistenceAdapter implements PersistenceAdapter {
     return Number(res?.lastInsertRowid ?? 0);
   }
 
+  async pruneDeltas(roomId: string, beforeSeq: number): Promise<number> {
+    const result = this.db
+      .prepare('DELETE FROM zorv_deltas WHERE room_id = ? AND seq < ?')
+      .run(roomId, beforeSeq) as { changes: number | bigint };
+    return Number(result.changes);
+  }
+
   async getDeltasSince(roomId: string, seq = 0): Promise<Uint8Array[]> {
     const rows = this.db
       .prepare('SELECT data FROM zorv_deltas WHERE room_id = ? AND seq > ? ORDER BY seq ASC')

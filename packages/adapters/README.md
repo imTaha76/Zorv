@@ -104,7 +104,7 @@ await client.quit();
 * Connection settings belong to the client you pass in, so pass a URL, host and port options, TLS settings or a password through the `ioredis` constructor as your deployment requires.
 * Keys are namespaced by the prefix. With the default prefix, a room uses `zorv:room:<roomId>:snapshot`, `zorv:room:<roomId>:deltas` and `zorv:room:<roomId>:seq`. A custom prefix replaces the leading `zorv` segment.
 * Durability depends on your Redis server configuration. Enable AOF or RDB persistence on the server if room data must survive a Redis restart, and keep snapshots and deltas in a database that is not configured for eviction.
-* Any client with compatible `getBuffer`, `set`, `incr`, `rpush`, `lrange`, `del` and optional `multi` methods satisfies the adapter, so a test double can stand in for a real server.
+* The adapter uses `get`, `set`, `rpush`, `lrange`, `del` and optional `multi`. Pruning also requires `eval` to trim the list and advance its sequence offset atomically.
 
 ## Choosing an adapter
 
@@ -121,6 +121,7 @@ interface PersistenceAdapter {
   saveSnapshot(roomId: string, snapshot: Uint8Array): Promise<void>;
   appendDelta(roomId: string, delta: Uint8Array): Promise<number>;
   getDeltasSince(roomId: string, seq?: number): Promise<Uint8Array[]>;
+  pruneDeltas(roomId: string, beforeSeq: number): Promise<number>;
 }
 ```
 
@@ -128,5 +129,6 @@ Notes that apply to both adapters:
 
 * Sequence numbers are per room and increase with every appended delta.
 * `getDeltasSince` returns deltas with a sequence number greater than the one you pass, in the order they were appended.
+* `pruneDeltas(roomId, 10)` removes only deltas with sequence numbers below 10 in that room and returns the number removed. It leaves the snapshot and remaining sequence numbers intact. Only prune deltas you no longer need for recovery.
 * `saveSnapshot` clears the stored deltas for the room, because the snapshot supersedes them.
 * Neither adapter opens or closes your database or client. Create the handle, pass it in, and close it during your own shutdown.

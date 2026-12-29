@@ -4,6 +4,7 @@ import {
   PostgresPersistenceAdapter,
   RedisPersistenceAdapter,
   SqlitePersistenceAdapter,
+  type PersistenceAdapter,
   type PostgresClientLike,
   type RedisClientLike,
 } from '../dist/index.js';
@@ -35,7 +36,7 @@ test('SqlitePersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and sa
   assert.equal((await adapter.getDeltasSince('room-a', 0)).length, 0);
 });
 
-test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => {
+function createRedisAdapter() {
   const kv = new Map<string, string>();
   const lists = new Map<string, string[]>();
   const mockRedis: RedisClientLike = {
@@ -64,9 +65,20 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
       const end = stop < 0 ? arr.length + stop + 1 : stop + 1;
       return arr.slice(start, end);
     },
+    async eval(_script, numKeys, listKey, baseKey, cutoff) {
+      assert.equal(numKeys, 2);
+      const base = Number(kv.get(baseKey) ?? 0);
+      const list = lists.get(listKey) ?? [];
+      const removed = list.splice(0, Math.max(0, Number(cutoff) - base - 1));
+      kv.set(baseKey, String(base + removed.length));
+      return removed.length;
+    },
   };
+  return new RedisPersistenceAdapter(mockRedis);
+}
 
-  const adapter = new RedisPersistenceAdapter(mockRedis);
+test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => {
+  const adapter = createRedisAdapter();
   assert.equal(await adapter.loadSnapshot('r1'), null);
 
   const d1 = new Uint8Array([10, 20]);
@@ -91,7 +103,7 @@ test('RedisPersistenceAdapter roundtrip with in-memory Redis mock', async () => 
   assert.deepEqual(await adapter.loadSnapshot('r1'), new Uint8Array(0));
 });
 
-test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and saveSnapshot (mocked)', async () => {
+function createPostgresAdapter() {
   const snapshots = new Map<string, Buffer>();
   const deltas: Array<{ seq: number; roomId: string; data: Buffer }> = [];
   let nextSeq = 1;
@@ -115,12 +127,14 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
       }
       if (normalized.startsWith('DELETE FROM zorv_deltas')) {
         const roomId = params[0] as string;
+        const cutoff = normalized.endsWith('AND seq < $2') ? Number(params[1]) : Infinity;
+        const previousLength = deltas.length;
         for (let i = deltas.length - 1; i >= 0; i -= 1) {
-          if (deltas[i].roomId === roomId) {
+          if (deltas[i].roomId === roomId && deltas[i].seq < cutoff) {
             deltas.splice(i, 1);
           }
         }
-        return { rows: [] as T[] };
+        return { rows: [] as T[], rowCount: previousLength - deltas.length };
       }
       if (normalized.startsWith('INSERT INTO zorv_deltas')) {
         const seq = nextSeq++;
@@ -140,7 +154,11 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
     },
   };
 
-  const adapter = new PostgresPersistenceAdapter(client);
+  return new PostgresPersistenceAdapter(client);
+}
+
+test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and saveSnapshot (mocked)', async () => {
+  const adapter = createPostgresAdapter();
   assert.equal(await adapter.loadSnapshot('room-pg'), null);
 
   const d1 = new Uint8Array([10, 20, 30]);
@@ -164,3 +182,41 @@ test('PostgresPersistenceAdapter loadSnapshot, appendDelta, getDeltasSince, and 
   assert.deepEqual(await adapter.loadSnapshot('room-pg'), snap);
   assert.deepEqual(await adapter.getDeltasSince('room-pg', 0), []);
 });
+
+async function checkPruning(adapter: PersistenceAdapter) {
+  const first = Uint8Array.of(1);
+  const second = Uint8Array.of(2);
+  const third = Uint8Array.of(3);
+  assert.equal(await adapter.pruneDeltas('a', 100), 0);
+  await adapter.saveSnapshot('a', first);
+  const start = await adapter.appendDelta('a', first);
+  await adapter.appendDelta('b', second);
+  const boundary = await adapter.appendDelta('a', second);
+  const end = await adapter.appendDelta('a', third);
+
+  assert.equal(await adapter.pruneDeltas('a', start), 0);
+  assert.equal(await adapter.pruneDeltas('a', boundary), 1);
+  assert.equal(await adapter.pruneDeltas('a', boundary), 0);
+  assert.deepEqual(await adapter.getDeltasSince('a'), [second, third]);
+  assert.deepEqual(await adapter.getDeltasSince('a', boundary), [third]);
+
+  assert.equal(await adapter.pruneDeltas('a', end + 100), 2);
+  assert.deepEqual(await adapter.getDeltasSince('a'), []);
+  assert.deepEqual(await adapter.getDeltasSince('b'), [second]);
+  assert.deepEqual(await adapter.loadSnapshot('a'), first);
+  assert.equal(await adapter.appendDelta('a', first), end + 1);
+  assert.deepEqual(await adapter.getDeltasSince('a', end), [first]);
+}
+
+test('SQLite pruneDeltas preserves the cutoff, sequences and other rooms', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  await checkPruning(new SqlitePersistenceAdapter(db));
+});
+
+test('Redis pruneDeltas preserves the cutoff, sequences and other rooms', () =>
+  checkPruning(createRedisAdapter()));
+
+test('PostgreSQL pruneDeltas preserves the cutoff, sequences and other rooms', () =>
+  checkPruning(createPostgresAdapter()));

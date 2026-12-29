@@ -3,6 +3,8 @@ export interface PersistenceAdapter {
   saveSnapshot(roomId: string, snapshot: Uint8Array): Promise<void>;
   appendDelta(roomId: string, delta: Uint8Array): Promise<number>;
   getDeltasSince(roomId: string, seq?: number): Promise<Uint8Array[]>;
+  /** Delete deltas with seq < beforeSeq in this room and return the number removed. */
+  pruneDeltas(roomId: string, beforeSeq: number): Promise<number>;
 }
 
 export { SqlitePersistenceAdapter, type SqliteDatabaseLike, type SqliteStatementLike } from './sqlite.js';

@@ -13,7 +13,19 @@ export interface RedisClientLike {
   rpush(key: string, ...values: string[]): Promise<number>;
   lrange(key: string, start: number, stop: number): Promise<string[]>;
   multi?(): RedisMultiLike;
+  eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
 }
+
+// The first stored delta has sequence base + 1. Trim and advance the base atomically
+// so overlapping prunes cannot remove the same prefix twice.
+const PRUNE_DELTAS = `
+  local base = tonumber(redis.call('GET', KEYS[2]) or '0')
+  local count = math.min(tonumber(ARGV[1]) - base - 1, redis.call('LLEN', KEYS[1]))
+  if count <= 0 then return 0 end
+  redis.call('LTRIM', KEYS[1], count, -1)
+  redis.call('INCRBY', KEYS[2], count)
+  return count
+`;
 
 export class RedisPersistenceAdapter implements PersistenceAdapter {
   private readonly client: RedisClientLike;
@@ -79,6 +91,16 @@ export class RedisPersistenceAdapter implements PersistenceAdapter {
       this.client.rpush(this.deltasKey(roomId), b64),
     ]);
     return base + len;
+  }
+
+  async pruneDeltas(roomId: string, beforeSeq: number): Promise<number> {
+    if (!this.client.eval) {
+      throw new Error('Redis pruneDeltas requires EVAL support');
+    }
+    const removed = await this.client.eval(
+      PRUNE_DELTAS, 2, this.deltasKey(roomId), this.seqBaseKey(roomId), String(beforeSeq),
+    );
+    return Number(removed);
   }
 
   async getDeltasSince(roomId: string, seq = 0): Promise<Uint8Array[]> {

@@ -2,6 +2,7 @@ import type { PersistenceAdapter } from './index.js';
 
 export interface PostgresQueryResultLike<T = Record<string, unknown>> {
   rows: T[];
+  rowCount?: number | null;
 }
 
 export interface PostgresClientLike {
@@ -82,6 +83,15 @@ export class PostgresPersistenceAdapter implements PersistenceAdapter {
       [roomId, Buffer.from(delta), now],
     );
     return Number(res.rows[0]?.seq ?? 0);
+  }
+
+  async pruneDeltas(roomId: string, beforeSeq: number): Promise<number> {
+    await this.init();
+    const result = await this.client.query(
+      'DELETE FROM zorv_deltas WHERE room_id = $1 AND seq < $2',
+      [roomId, beforeSeq],
+    );
+    return result.rowCount ?? 0;
   }
 
   async getDeltasSince(roomId: string, seq = 0): Promise<Uint8Array[]> {
