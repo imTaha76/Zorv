@@ -104,7 +104,7 @@ await client.quit();
 * Connection settings belong to the client you pass in, so pass a URL, host and port options, TLS settings or a password through the `ioredis` constructor as your deployment requires.
 * Keys are namespaced by the prefix. With the default prefix, a room uses `zorv:room:<roomId>:snapshot`, `zorv:room:<roomId>:deltas` and `zorv:room:<roomId>:seq`. A custom prefix replaces the leading `zorv` segment.
 * Durability depends on your Redis server configuration. Enable AOF or RDB persistence on the server if room data must survive a Redis restart, and keep snapshots and deltas in a database that is not configured for eviction.
-* The adapter uses `get`, `set`, `rpush`, `lrange`, `del` and optional `multi`. Pruning also requires `eval` to trim the list and advance its sequence offset atomically.
+* The adapter uses `get`, `set`, `rpush`, `lrange`, `del` and optional `multi`. Pruning requires `eval`. Use EVAL-capable clients for every reader and writer sharing a pruned room so reads, appends and snapshots observe the list and sequence offset atomically.
 * `listRooms` also needs the client's `scan` method. It walks the keyspace in batches with `SCAN` instead of blocking the server with `KEYS`. It does not support Redis Cluster or the `ioredis` `keyPrefix` option, so use the adapter's own prefix argument instead.
 
 ## Choosing an adapter

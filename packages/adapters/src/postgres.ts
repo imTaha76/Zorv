@@ -96,11 +96,13 @@ export class PostgresPersistenceAdapter implements PersistenceAdapter {
 
   async pruneDeltas(roomId: string, beforeSeq: number): Promise<number> {
     await this.init();
-    const result = await this.client.query(
-      'DELETE FROM zorv_deltas WHERE room_id = $1 AND seq < $2',
+    const result = await this.client.query<{ removed: string | number }>(
+      `WITH pruned AS (
+        DELETE FROM zorv_deltas WHERE room_id = $1 AND seq < $2 RETURNING 1
+      ) SELECT COUNT(*) AS removed FROM pruned`,
       [roomId, beforeSeq],
     );
-    return result.rowCount ?? 0;
+    return Number(result.rows[0].removed);
   }
 
   async getDeltasSince(roomId: string, seq = 0): Promise<Uint8Array[]> {

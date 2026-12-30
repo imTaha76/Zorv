@@ -98,11 +98,23 @@ function createRedisAdapter() {
       const end = stop < 0 ? arr.length + stop + 1 : stop + 1;
       return arr.slice(start, end);
     },
-    async eval(_script, numKeys, listKey, baseKey, cutoff) {
-      assert.equal(numKeys, 2);
+    async eval(script, numKeys, listKey, baseKey, arg, snapshot) {
       const base = Number(kv.get(baseKey) ?? 0);
       const list = lists.get(listKey) ?? [];
-      const removed = list.splice(0, Math.max(0, Number(cutoff) - base - 1));
+      if (numKeys === 3) {
+        kv.set(baseKey, String(base + list.length));
+        kv.set(arg, snapshot);
+        lists.delete(listKey);
+        return 1;
+      }
+      assert.equal(numKeys, 2);
+      if (script.includes("'RPUSH'")) {
+        lists.set(listKey, list);
+        return base + list.push(arg);
+      }
+      if (script.includes("'LRANGE'")) return list.slice(Math.max(0, Number(arg) - base));
+      assert.ok(script.includes("'LTRIM'"));
+      const removed = list.splice(0, Math.max(0, Number(arg) - base - 1));
       kv.set(baseKey, String(base + removed.length));
       return removed.length;
     },
@@ -191,16 +203,16 @@ function createPostgresAdapter() {
         snapshots.set(params[0] as string, Buffer.from(params[1] as Buffer));
         return { rows: [] as T[] };
       }
-      if (normalized.startsWith('DELETE FROM zorv_deltas')) {
+      if (normalized.startsWith('DELETE FROM zorv_deltas') || normalized.startsWith('WITH pruned AS')) {
         const roomId = params[0] as string;
-        const cutoff = normalized.endsWith('AND seq < $2') ? Number(params[1]) : Infinity;
+        const cutoff = normalized.includes('AND seq < $2') ? Number(params[1]) : Infinity;
         const previousLength = deltas.length;
         for (let i = deltas.length - 1; i >= 0; i -= 1) {
           if (deltas[i].roomId === roomId && deltas[i].seq < cutoff) {
             deltas.splice(i, 1);
           }
         }
-        return { rows: [] as T[], rowCount: previousLength - deltas.length };
+        return { rows: [{ removed: String(previousLength - deltas.length) }] as T[] };
       }
       if (normalized.startsWith('WITH deleted_deltas AS (DELETE FROM zorv_deltas WHERE room_id = $1)')) {
         const roomId = params[0] as string;
@@ -321,6 +333,28 @@ test('SQLite pruneDeltas preserves the cutoff, sequences and other rooms', async
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   await checkPruning(new SqlitePersistenceAdapter(db));
+});
+
+test('Redis clients without EVAL retain basic operations but cannot prune', async () => {
+  const { adapter, mockRedis } = createRedisAdapter();
+  delete mockRedis.eval;
+  const data = Uint8Array.of(1);
+  assert.equal(await adapter.appendDelta('r', data), 1);
+  await assert.rejects(adapter.pruneDeltas('r', 2), /EVAL/);
+  assert.deepEqual(await adapter.getDeltasSince('r'), [data]);
+  await adapter.saveSnapshot('r', data);
+  assert.equal(await adapter.appendDelta('r', data), 2);
+});
+
+test('Redis operations avoid separate base and list commands when pruning is supported', async () => {
+  const { adapter, mockRedis } = createRedisAdapter();
+  const unexpected = async () => { throw new Error('Non-atomic delta access'); };
+  mockRedis.get = mockRedis.rpush = mockRedis.lrange = unexpected;
+  const data = Uint8Array.of(1);
+  assert.equal(await adapter.appendDelta('r', data), 1);
+  assert.deepEqual(await adapter.getDeltasSince('r'), [data]);
+  await adapter.saveSnapshot('r', data);
+  assert.equal(await adapter.appendDelta('r', data), 2);
 });
 
 test('Redis pruneDeltas preserves the cutoff, sequences and other rooms', () =>
