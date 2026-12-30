@@ -300,6 +300,7 @@ for (const authCase of authCases) {
       child.kill('SIGTERM');
     });
 
+
     try {
       await waitForHealth(port);
       ws = new WebSocket(`ws://127.0.0.1:${port}`);
@@ -473,7 +474,10 @@ test('authenticated client cannot switch to an unauthorized room', { timeout: 10
 });
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-  test(`signaling server shuts down cleanly on ${signal} and closes active WebSocket clients with 1001`, async () => {
+  test(
+    `signaling server shuts down cleanly on ${signal} and closes active WebSocket clients with 1001`,
+    { skip: process.platform === 'win32' ? 'POSIX signals are not delivered on Windows' : false },
+    async () => {
     const port = 20000 + Math.floor(Math.random() * 10000);
     const child = spawn(process.execPath, [serverEntry], {
       env: {
