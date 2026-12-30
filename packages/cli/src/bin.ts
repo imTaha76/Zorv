@@ -123,6 +123,8 @@ function encodeFrame(tag: number, payload: Uint8Array): Uint8Array {
   return frame;
 }
 
+type OutputFormat = 'text' | 'json';
+
 function parseArgs(argv: string[]): {
   filePath: string;
   baseUrl: string;
@@ -131,6 +133,7 @@ function parseArgs(argv: string[]): {
   relayUrl?: string;
   noColor: boolean;
   readOnly: boolean;
+  format: OutputFormat;
 } {
   let filePath = '';
   let baseUrl = 'http://localhost:5173';
@@ -139,6 +142,7 @@ function parseArgs(argv: string[]): {
   let relayUrl: string | undefined;
   let noColor = false;
   let readOnly = false;
+  let format: OutputFormat = 'text';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -157,32 +161,183 @@ function parseArgs(argv: string[]): {
       noColor = true;
     } else if (arg === '--read-only') {
       readOnly = true;
+    } else if (arg === '--format' || arg.startsWith('--format=')) {
+      const value = arg.startsWith('--format=') ? arg.slice('--format='.length) : argv[++i];
+      if (value !== 'text' && value !== 'json') {
+        console.error(`Invalid --format value: ${value ?? '(missing)'}. Expected "text" or "json".`);
+        process.exit(1);
+      }
+      format = value;
     } else if (!arg.startsWith('-')) {
       filePath = arg;
     }
   }
 
   if (!filePath) {
-    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--no-color]');
+    console.error(
+      'Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--no-color] [--read-only] [--format text|json]',
+    );
     process.exit(1);
   }
 
-  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl, noColor };
+  return {
+    filePath: resolve(filePath),
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    host,
+    port,
+    relayUrl,
+    noColor,
+    readOnly,
+    format,
+  };
+}
+
+function parseExportArgs(argv: string[]): {
+  wsUrl: string;
+  keyB64: string;
+  outPath: string;
+  timeoutMs: number;
+  format: OutputFormat;
+} {
+  let targetUrl = '';
+  let outPath = '';
+  let keyB64 = '';
+  let timeoutMs = 5000;
+  let format: OutputFormat = 'text';
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if ((arg === '--out' || arg === '-o') && argv[i + 1]) {
+      outPath = argv[++i];
+    } else if (arg === '--key' && argv[i + 1]) {
+      keyB64 = argv[++i];
+    } else if (arg === '--timeout' && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[++i], 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        timeoutMs = parsed;
+      }
+    } else if (arg === '--format' || arg.startsWith('--format=')) {
+      const value = arg.startsWith('--format=') ? arg.slice('--format='.length) : argv[++i];
+      if (value !== 'text' && value !== 'json') {
+        console.error(`Invalid --format value: ${value ?? '(missing)'}. Expected "text" or "json".`);
+        process.exit(1);
+      }
+      format = value;
+    } else if (!arg.startsWith('-') && !targetUrl) {
+      targetUrl = arg;
+    }
+  }
+
+  let wsUrl = targetUrl;
+  if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) {
+    const parsed = new URL(targetUrl);
+    wsUrl = parsed.searchParams.get('ws') ?? '';
+    if (!keyB64 && parsed.hash) {
+      keyB64 = new URLSearchParams(parsed.hash.slice(1)).get('key') ?? '';
+    }
+  }
+
+  if (!wsUrl || !keyB64 || !outPath) {
+    console.error(
+      'Usage: zorv export <share-url|ws-url> --out <file> [--key <base64url-key>] [--timeout <ms>] [--format text|json]',
+    );
+    process.exit(1);
+  }
+
+  return { wsUrl, keyB64, outPath: resolve(outPath), timeoutMs, format };
+}
+
+async function runExport(argv: string[]): Promise<void> {
+  const { wsUrl, keyB64, outPath, timeoutMs, format } = parseExportArgs(argv);
+  const rawKey = Buffer.from(keyB64, 'base64url');
+  const roomKey = await webcrypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+  const doc = await ZorvDoc.create();
+
+  await new Promise<void>((resolveExport, rejectExport) => {
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    let settled = false;
+
+    const finish = (err?: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      ws.terminate();
+      if (err) {
+        rejectExport(err);
+      } else {
+        resolveExport();
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Timed out after ${timeoutMs}ms waiting for room state from ${wsUrl}`));
+    }, timeoutMs);
+
+    ws.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+
+    ws.on('message', (raw, isBinary) => {
+      if (!isBinary) {
+        return;
+      }
+      void (async () => {
+        try {
+          const data = rawDataToUint8Array(raw as Buffer | ArrayBuffer | Buffer[]);
+          if (data.byteLength === 0) {
+            return;
+          }
+          const tag = data[0];
+          const body = data.subarray(1);
+          const plain = await decryptPayload(roomKey, body, tag);
+          if (!plain) {
+            return;
+          }
+          if (tag === FRAME_STATE_VECTOR) {
+            const emptySv = doc.getStateVector();
+            const encSv = await encryptPayload(roomKey, emptySv, FRAME_STATE_VECTOR);
+            ws.send(encodeFrame(FRAME_STATE_VECTOR, encSv));
+          } else if (tag === FRAME_DELTA) {
+            doc.applyDelta(plain);
+            const text = doc.getText();
+            atomicWriteFile(outPath, text);
+            if (format === 'json') {
+              console.log(
+                JSON.stringify({
+                  status: 'exported',
+                  outPath,
+                  bytes: Buffer.byteLength(text, 'utf8'),
+                }),
+              );
+            } else {
+              console.log(`Exported ${Buffer.byteLength(text, 'utf8')} bytes to ${outPath}`);
+            }
+            finish();
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    });
+  });
+
+  doc.destroy();
 }
 
 async function main(): Promise<void> {
-  const { filePath, baseUrl, host, port, relayUrl, noColor } = parseArgs(process.argv.slice(2));
-  const colorEnabled = !noColor && !process.env.NO_COLOR;
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'export') {
+    await runExport(argv.slice(1));
+    return;
+  }
+
+  const { filePath, baseUrl, host, port, relayUrl, noColor, readOnly, format } = parseArgs(argv);
+  const colorEnabled = !noColor && !process.env.NO_COLOR && format === 'text';
   const paint = (code: string, text: string): string => (colorEnabled ? `\x1b[${code}m${text}\x1b[0m` : text);
-    console.error('Usage: zorv <file> [--url <web-url>] [--host <addr>] [--port <num>] [--relay <wss-url>] [--read-only]');
-    process.exit(1);
-  }
-
-  return { filePath: resolve(filePath), baseUrl: baseUrl.replace(/\/+$/, ''), host, port, relayUrl, readOnly };
-}
-
-async function main(): Promise<void> {
-  const { filePath, baseUrl, host, port, relayUrl, readOnly } = parseArgs(process.argv.slice(2));
 
   if (!existsSync(filePath)) {
     writeFileSync(filePath, '', 'utf8');
@@ -372,25 +527,39 @@ async function main(): Promise<void> {
     console.error('File watcher error:', err);
   });
 
-  console.log('');
-  console.log(paint('1', `Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`));
-  console.log(`WebSocket sync server listening on ${paint('36', `ws://${host}:${actualPort}`)}`);
-  console.log(`Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`);
-  if (readOnly) {
-    console.log('Read-only mode enabled: remote updates write to disk, local edits are not broadcast.');
-  }
-  console.log(`WebSocket sync server listening on ws://${host}:${actualPort}`);
-  if (relayUrl) {
-    console.log(`Remote relay URL: ${paint('36', relayUrl)}`);
+  if (format === 'json') {
+    console.log(
+      JSON.stringify({
+        status: 'listening',
+        file: filePath,
+        roomId,
+        host,
+        port: actualPort,
+        wsUrl: localWsUrl,
+        relayUrl: relayUrl ?? null,
+        shareUrl,
+        readOnly,
+      }),
+    );
   } else {
-    console.log('For remote teammates, expose this port via Cloudflare Tunnel:');
-    console.log(`  cloudflared tunnel --url http://localhost:${actualPort}`);
+    console.log('');
+    console.log(paint('1', `Zorv E2EE live sync active for ${basename(filePath)} (${filePath})`));
+    if (readOnly) {
+      console.log('Read-only mode enabled: remote updates write to disk, local edits are not broadcast.');
+    }
+    console.log(`WebSocket sync server listening on ${paint('36', `ws://${host}:${actualPort}`)}`);
+    if (relayUrl) {
+      console.log(`Remote relay URL: ${paint('36', relayUrl)}`);
+    } else {
+      console.log('For remote teammates, expose this port via Cloudflare Tunnel:');
+      console.log(`  cloudflared tunnel --url http://localhost:${actualPort}`);
+    }
+    console.log('');
+    console.log('Shareable E2EE Room URL (copy & open in any browser):');
+    console.log(`  ${paint('36', shareUrl)}`);
+    console.log('');
+    console.log('Press Ctrl+C to stop.');
   }
-  console.log('');
-  console.log('Shareable E2EE Room URL (copy & open in any browser):');
-  console.log(`  ${paint('36', shareUrl)}`);
-  console.log('');
-  console.log('Press Ctrl+C to stop.');
 
   const shutdown = () => {
     if (debounceTimer !== null) {

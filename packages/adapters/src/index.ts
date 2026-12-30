@@ -5,6 +5,10 @@ export interface PersistenceAdapter {
   getDeltasSince(roomId: string, seq?: number): Promise<Uint8Array[]>;
   /** Delete deltas with seq < beforeSeq in this room and return the number removed. */
   pruneDeltas(roomId: string, beforeSeq: number): Promise<number>;
+  /** Remove the room's snapshot and deltas. Does nothing if the room does not exist. */
+  deleteRoom(roomId: string): Promise<void>;
+  /** List every room that has a snapshot or deltas, once each and in no particular order. */
+  listRooms(): Promise<string[]>;
 }
 
 export { SqlitePersistenceAdapter, type SqliteDatabaseLike, type SqliteStatementLike } from './sqlite.js';

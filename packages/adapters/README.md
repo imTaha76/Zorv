@@ -105,6 +105,7 @@ await client.quit();
 * Keys are namespaced by the prefix. With the default prefix, a room uses `zorv:room:<roomId>:snapshot`, `zorv:room:<roomId>:deltas` and `zorv:room:<roomId>:seq`. A custom prefix replaces the leading `zorv` segment.
 * Durability depends on your Redis server configuration. Enable AOF or RDB persistence on the server if room data must survive a Redis restart, and keep snapshots and deltas in a database that is not configured for eviction.
 * The adapter uses `get`, `set`, `rpush`, `lrange`, `del` and optional `multi`. Pruning also requires `eval` to trim the list and advance its sequence offset atomically.
+* `listRooms` also needs the client's `scan` method. It walks the keyspace in batches with `SCAN` instead of blocking the server with `KEYS`. It does not support Redis Cluster or the `ioredis` `keyPrefix` option, so use the adapter's own prefix argument instead.
 
 ## Choosing an adapter
 
@@ -122,6 +123,8 @@ interface PersistenceAdapter {
   appendDelta(roomId: string, delta: Uint8Array): Promise<number>;
   getDeltasSince(roomId: string, seq?: number): Promise<Uint8Array[]>;
   pruneDeltas(roomId: string, beforeSeq: number): Promise<number>;
+  deleteRoom(roomId: string): Promise<void>;
+  listRooms(): Promise<string[]>;
 }
 ```
 
@@ -131,4 +134,6 @@ Notes that apply to both adapters:
 * `getDeltasSince` returns deltas with a sequence number greater than the one you pass, in the order they were appended.
 * `pruneDeltas(roomId, 10)` removes only deltas with sequence numbers below 10 in that room and returns the number removed. It leaves the snapshot and remaining sequence numbers intact. Only prune deltas you no longer need for recovery.
 * `saveSnapshot` clears the stored deltas for the room, because the snapshot supersedes them.
+* `deleteRoom` removes the snapshot and all deltas for the room. Deleting a room that does not exist does nothing. In Redis, a room that is created again under the same id starts its sequence numbers from 1, so clients should drop any sequence number they saved before the delete.
+* `listRooms` returns each room that has a snapshot or deltas once, in no particular order.
 * Neither adapter opens or closes your database or client. Create the handle, pass it in, and close it during your own shutdown.

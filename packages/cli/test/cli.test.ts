@@ -136,7 +136,7 @@ test('cli loads file, syncs E2EE binary frames, writes back to disk, and watches
       const timer = setTimeout(() => rejectUrl(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8');
-        const match = stdout.match(/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[^\s]+/);
+        const match = stdout.match(/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[A-Za-z0-9_-]+/);
         if (match) {
           clearTimeout(timer);
           resolveUrl(match[0]);
@@ -217,7 +217,7 @@ test('cli --read-only receives remote updates and writes to disk without broadca
       const timer = setTimeout(() => rejectUrl(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8');
-        const match = stdout.match(/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[^\s]+/);
+        const match = stdout.match(/http:\/\/localhost:\d+\/\?room=[^\s]+#key=[A-Za-z0-9_-]+/);
         if (match) {
           clearTimeout(timer);
           resolveUrl(match[0]);
@@ -277,6 +277,104 @@ test('cli --read-only receives remote updates and writes to disk without broadca
   } finally {
     const exited = new Promise<void>((r) => child.once('exit', () => r()));
     child.kill('SIGTERM');
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cli --format json emits structured JSON startup payload and rejects invalid format', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-json-'));
+  const filePath = join(dir, 'notes.md');
+  writeFileSync(filePath, 'hello', 'utf8');
+
+  const child = spawn(process.execPath, [cliEntry, filePath, '--port', '0', '--read-only', '--format', 'json'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    const payload = await new Promise<Record<string, unknown>>((resolveJson, rejectJson) => {
+      let stdout = '';
+      const timer = setTimeout(() => rejectJson(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        const line = stdout.trim().split(/\r?\n/)[0];
+        if (line?.startsWith('{') && line.endsWith('}')) {
+          clearTimeout(timer);
+          resolveJson(JSON.parse(line) as Record<string, unknown>);
+        }
+      });
+    });
+
+    assert.equal(payload.status, 'listening');
+    assert.equal(payload.readOnly, true);
+    assert.equal(typeof payload.roomId, 'string');
+    assert.equal(typeof payload.port, 'number');
+    assert.ok(String(payload.wsUrl).startsWith('ws://localhost:'));
+    assert.ok(String(payload.shareUrl).includes('#key='));
+  } finally {
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
+    child.kill('SIGTERM');
+    await exited;
+  }
+
+  const badChild = spawn(process.execPath, [cliEntry, filePath, '--format', 'xml'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const badExit = await new Promise<number | null>((resolveExit) => {
+    badChild.once('exit', (code) => resolveExit(code));
+  });
+  assert.equal(badExit, 1);
+
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('cli export subcommand connects to active room and writes document state to output file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zorv-cli-export-'));
+  const srcPath = join(dir, 'source.md');
+  const outPath = join(dir, 'dumped.md');
+  writeFileSync(srcPath, 'hello export world', 'utf8');
+
+  const serverChild = spawn(process.execPath, [cliEntry, srcPath, '--port', '0', '--format', 'json'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    const shareUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      let stdout = '';
+      const timer = setTimeout(() => rejectUrl(new Error(`CLI timed out. Output: ${stdout}`)), 5000);
+      serverChild.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+        const line = stdout.trim().split(/\r?\n/)[0];
+        if (line?.startsWith('{') && line.endsWith('}')) {
+          clearTimeout(timer);
+          const parsed = JSON.parse(line) as { shareUrl: string };
+          resolveUrl(parsed.shareUrl);
+        }
+      });
+    });
+
+    const exportChild = spawn(
+      process.execPath,
+      [cliEntry, 'export', shareUrl, '--out', outPath, '--format', 'json'],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+
+    let exportStdout = '';
+    exportChild.stdout.on('data', (chunk: Buffer) => {
+      exportStdout += chunk.toString('utf8');
+    });
+    const exportCode = await new Promise<number | null>((resolveCode) => {
+      exportChild.once('exit', (code) => resolveCode(code));
+    });
+
+    assert.equal(exportCode, 0);
+    assert.equal(readFileSync(outPath, 'utf8'), 'hello export world');
+    const summary = JSON.parse(exportStdout.trim()) as { status: string; bytes: number };
+    assert.equal(summary.status, 'exported');
+    assert.equal(summary.bytes, 18);
+  } finally {
+    const exited = new Promise<void>((r) => serverChild.once('exit', () => r()));
+    serverChild.kill('SIGTERM');
     await exited;
     rmSync(dir, { recursive: true, force: true });
   }

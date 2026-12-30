@@ -7,6 +7,7 @@ export interface RedisMultiLike {
 }
 
 export interface RedisClientLike {
+  ping?(): Promise<string>;
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
@@ -14,6 +15,13 @@ export interface RedisClientLike {
   lrange(key: string, start: number, stop: number): Promise<string[]>;
   multi?(): RedisMultiLike;
   eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
+  scan?(
+    cursor: string,
+    matchToken: 'MATCH',
+    pattern: string,
+    countToken: 'COUNT',
+    count: number,
+  ): Promise<[cursor: string, keys: string[]]>;
 }
 
 // The first stored delta has sequence base + 1. Trim and advance the base atomically
@@ -34,6 +42,18 @@ export class RedisPersistenceAdapter implements PersistenceAdapter {
   constructor(client: RedisClientLike, prefix = 'zorv') {
     this.client = client;
     this.prefix = prefix;
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      if (this.client.ping) {
+        return (await this.client.ping()) === 'PONG';
+      }
+      await this.client.get(`${this.prefix}:health`);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private snapKey(roomId: string): string {
@@ -108,5 +128,32 @@ export class RedisPersistenceAdapter implements PersistenceAdapter {
     const start = Math.max(0, seq - base);
     const items = await this.client.lrange(this.deltasKey(roomId), start, -1);
     return items.map((b64) => new Uint8Array(Buffer.from(b64, 'base64')));
+  }
+
+  async deleteRoom(roomId: string): Promise<void> {
+    await this.client.del(this.snapKey(roomId), this.deltasKey(roomId), this.seqBaseKey(roomId));
+  }
+
+  async listRooms(): Promise<string[]> {
+    if (!this.client.scan) {
+      throw new Error('RedisPersistenceAdapter.listRooms requires a client with scan support');
+    }
+    const keyPrefixes = [this.snapKey(''), this.deltasKey('')];
+    // Escape glob characters so a prefix such as "app[1]" is matched literally.
+    const pattern = `${this.prefix.replace(/[\\*?[\]]/g, '\\$&')}:*`;
+    // SCAN may return the same key more than once, and a room can have both keys.
+    const rooms = new Set<string>();
+    let cursor = '0';
+    do {
+      const [next, keys] = await this.client.scan(cursor, 'MATCH', pattern, 'COUNT', 1000);
+      for (const key of keys) {
+        const keyPrefix = keyPrefixes.find((p) => key.startsWith(p));
+        if (keyPrefix !== undefined) {
+          rooms.add(key.slice(keyPrefix.length));
+        }
+      }
+      cursor = next;
+    } while (cursor !== '0');
+    return [...rooms];
   }
 }
